@@ -12,6 +12,8 @@ from datetime import datetime, timedelta
 import jwt
 from pydantic import BaseModel
 import io
+import asyncio
+from fastapi.responses import StreamingResponse
 
 from utils import (
     extract_text_from_file,
@@ -44,9 +46,19 @@ app.add_middleware(
 # In-memory storage (replace with database in production)
 processed_results = []
 job_descriptions = {}
+progressCallbacks = {}  # Store progress callbacks for each processing job
+job_description_history = []  # Store job description history with timestamps
 
 # JSON file for persistent storage
 RESUMES_JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resumes.json")
+JD_HISTORY_JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jd_history.json")
+INTERVIEW_HISTORY_JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "interview_history.json")
+
+# Event to signal processing completion
+processing_complete = {}
+
+# Progress tracking - Global variable to track processing progress
+current_progress = {"progress": 0, "status": "idle", "message": "Ready", "processed": 0, "total": 0}
 
 def load_resumes_from_json():
     """Load resumes from JSON file"""
@@ -74,6 +86,61 @@ def clear_resumes_json():
             os.remove(RESUMES_JSON_PATH)
     except Exception as e:
         print(f"Error clearing resumes JSON: {e}")
+
+def load_jd_history_from_json():
+    """Load job description history from JSON file"""
+    if os.path.exists(JD_HISTORY_JSON_PATH):
+        try:
+            with open(JD_HISTORY_JSON_PATH, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"Error loading JD history from JSON: {e}")
+            return []
+    return []
+
+def save_jd_history_to_json(history):
+    """Save job description history to JSON file"""
+    try:
+        with open(JD_HISTORY_JSON_PATH, 'w', encoding='utf-8') as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Error saving JD history to JSON: {e}")
+
+def load_interview_history_from_json():
+    """Load interview history from JSON file"""
+    if os.path.exists(INTERVIEW_HISTORY_JSON_PATH):
+        try:
+            with open(INTERVIEW_HISTORY_JSON_PATH, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"Error loading interview history from JSON: {e}")
+            return []
+    return []
+
+def save_interview_history_to_json(history):
+    """Save interview history to JSON file"""
+    try:
+        with open(INTERVIEW_HISTORY_JSON_PATH, 'w', encoding='utf-8') as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Error saving interview history to JSON: {e}")
+
+def add_to_interview_history(candidate_data):
+    """Add a candidate to interview history"""
+    interview_history = load_interview_history_from_json()
+    
+    # Check if candidate already exists in history
+    existing_ids = [c.get('candidate_id') for c in interview_history]
+    if candidate_data.get('candidate_id') in existing_ids:
+        return  # Don't add duplicate
+    
+    # Add timestamp to the candidate data
+    history_entry = {
+        **candidate_data,
+        'advanced_at': datetime.now().isoformat()
+    }
+    interview_history.append(history_entry)
+    save_interview_history_to_json(interview_history)
 
 # Pydantic models
 class LoginRequest(BaseModel):
@@ -609,6 +676,18 @@ async def save_job_description(jd: JobDescription):
     BASE_DIR = Path(__file__).resolve().parent
     JD_PATH = BASE_DIR / "job_description.txt"
     JD_PATH.write_text(jd.jd_text, encoding="utf-8")
+    
+    # Save to job description history
+    global job_description_history
+    history_entry = {
+        "id": len(job_description_history) + 1,
+        "jd_text": jd.jd_text,
+        "timestamp": datetime.now().isoformat(),
+        "preview": jd.jd_text[:200] + "..." if len(jd.jd_text) > 200 else jd.jd_text
+    }
+    job_description_history.append(history_entry)
+    save_jd_history_to_json(job_description_history)
+    
     return {"message": "Job description saved"}
 
 @app.get("/job-description")
@@ -620,6 +699,25 @@ async def get_job_description():
     else:
         jd_text = ""
     return {"jd_text": jd_text}
+
+@app.get("/job-description-history")
+async def get_job_description_history():
+    """Get job description history"""
+    global job_description_history
+    # Load from JSON if not in memory
+    if not job_description_history:
+        job_description_history = load_jd_history_from_json()
+    return {"history": job_description_history}
+
+@app.get("/resume-history")
+async def get_resume_history():
+    """Get resume screening history"""
+    # Load resumes from JSON file
+    resumes = load_resumes_from_json()
+    
+    # Add processing timestamp info if not present
+    # For now, return all resumes with their data
+    return {"history": resumes, "count": len(resumes)}
 
 @app.delete("/resumes/{index}")
 async def delete_resume(index: str):
@@ -644,6 +742,11 @@ async def delete_resume(index: str):
             return {"message": f"Resume for {deleted_resume.get('Name', 'Unknown')} deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Resume index not found")
+
+@app.get("/progress")
+async def get_progress():
+    """Endpoint to get the current processing progress"""
+    return current_progress
 
 if __name__ == "__main__":
     import uvicorn

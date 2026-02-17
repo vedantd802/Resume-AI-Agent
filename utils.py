@@ -295,13 +295,19 @@ def extract_keywords_with_model(text, top_n=20, model_hint=None):
         skills = extract_skills(text)
         return _normalize_keywords(skills, top_n=top_n, source_text=text)
 
-def ollama_status(model='qwen:0.5b'):
-    """Return status about the Python package / client and whether a model is available."""
+def ollama_status(model='qwen:0.5b', timeout=5):
+    """Return status about the Python package / client and whether a model is available.
+    
+    Args:
+        model: The model name to check for availability
+        timeout: Timeout in seconds for the connection attempt (default 5)
+    """
     status = {
         'available': ollama is not None,
         'client': ollama_client is not None,
         'model_loaded': False,
-        'models': []
+        'models': [],
+        'error': None
     }
 
     if ollama is None:
@@ -319,7 +325,26 @@ def ollama_status(model='qwen:0.5b'):
         if models is None and ollama is not None:
             if hasattr(ollama, 'list'):
                 try:
+                    # Add timeout handling for network errors
+                    import socket
+                    socket.setdefaulttimeout(timeout)
                     models = ollama.list().models if hasattr(ollama.list(), 'models') else ollama.list()
+                except socket.timeout:
+                    status['error'] = f'Connection timeout: Ollama server not responding after {timeout} seconds'
+                    status['message'] = 'Ollama server connection timeout'
+                    return status
+                except ConnectionRefusedError:
+                    status['error'] = 'Connection refused: Ollama server is not running. Please start Ollama with "ollama serve"'
+                    status['message'] = 'Ollama server not running'
+                    return status
+                except OSError as os_err:
+                    if 'Network is unreachable' in str(os_err) or 'No route to host' in str(os_err):
+                        status['error'] = 'Network error: Cannot reach Ollama server. Please check if Ollama is running.'
+                        status['message'] = 'Network error connecting to Ollama'
+                    else:
+                        status['error'] = f'OS error: {str(os_err)}'
+                        status['message'] = 'Ollama connection error'
+                    return status
                 except Exception:
                     models = ollama.list()
             elif hasattr(ollama, 'models'):
@@ -338,8 +363,22 @@ def ollama_status(model='qwen:0.5b'):
                     names.append(str(m))
             status['models'] = names
             status['model_loaded'] = model in names
+    except socket.timeout:
+        status['error'] = f'Connection timeout: Ollama server not responding after {timeout} seconds'
+        status['message'] = 'Ollama server connection timeout'
+    except ConnectionRefusedError:
+        status['error'] = 'Connection refused: Ollama server is not running. Please start Ollama with "ollama serve"'
+        status['message'] = 'Ollama server not running'
+    except OSError as os_err:
+        if 'Network is unreachable' in str(os_err) or 'No route to host' in str(os_err):
+            status['error'] = 'Network error: Cannot reach Ollama server. Please check if Ollama is running.'
+            status['message'] = 'Network error connecting to Ollama'
+        else:
+            status['error'] = f'OS error: {str(os_err)}'
+            status['message'] = 'Ollama connection error'
     except Exception as exc:
         status['error'] = str(exc)
+        status['message'] = 'Error checking Ollama status'
 
     return status
 
@@ -1414,7 +1453,8 @@ def analyze_resume_simple(resume_text, jd_info_str, use_llm=False):
         if use_llm:
             try:
                 status = ollama_status()
-                if status.get('available') and 'qwen' in str(status.get('models', [])):
+                # Check if Ollama is available and has models, also check for errors
+                if status.get('available') and 'qwen' in str(status.get('models', [])) and not status.get('error'):
                     prompt = f"""
 Analyze the following resume against the job description and return a JSON object with the following keys:
 - score: a number from 0 to 100
